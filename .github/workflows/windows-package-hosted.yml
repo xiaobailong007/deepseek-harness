@@ -1,0 +1,147 @@
+name: Package Desktop · Windows · x64 (hosted runner, unsigned)
+
+# Upstream's windows-package.yml requires the self-hosted `dsh-win-package-trial`
+# runner and a machine preset with EV signing credentials. This variant runs on
+# a GitHub-hosted `windows-latest` image, which already provides Visual Studio
+# C++ Build Tools, PowerShell 7, Python, and tar, and produces an unsigned
+# installer for local installation testing only. It never publishes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      compression_level:
+        description: '安装器压缩等级：3 打包较快，7 体积更小'
+        type: choice
+        options: ['3', '7']
+        default: '3'
+        required: true
+      gate_concurrency:
+        description: '构建并发度：托管 runner 仅 4 vCPU / 16 GB，默认 2'
+        type: string
+        default: '2'
+        required: false
+      cleanup_toolchains:
+        description: '先删除镜像里用不到的大型工具链，为构建腾出磁盘'
+        type: boolean
+        default: true
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-desktop-package-hosted-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      # CI runs must never report to the production telemetry endpoint.
+      DSH_TELEMETRY_DISABLED: '1'
+      DSH_GATE_CONCURRENCY: ${{ inputs.gate_concurrency }}
+      PACKAGE_WINDOWS_COMPRESSION_LEVEL: ${{ inputs.compression_level }}
+    steps:
+      - name: Report free space before cleanup
+        run: |
+          Get-PSDrive C | Select-Object Name, @{n='FreeGB'; e={[math]::Round($_.Free / 1GB, 1)}} | Format-Table
+          node -e "const os=require('node:os'); console.log(JSON.stringify({node:process.version,cpus:os.availableParallelism(),totalGB:Math.round(os.totalmem()/2**30)}))"
+
+      - name: Free disk space
+        if: inputs.cleanup_toolchains
+        # The packaging sequence materializes a full Electron application plus
+        # the bundled dsh runtime; the hosted image's optional toolchains are
+        # not needed and are the largest reclaimable item.
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Continue'
+          foreach ($path in @(
+              'C:\Program Files\Android',
+              'C:\Program Files\dotnet\sdk',
+              'C:\Program Files\Google',
+              'C:\Program Files\Microsoft SDKs\Azure',
+              'C:\Program Files\Mozilla Firefox',
+              'C:\Program Files (x86)\Android',
+              'C:\ProgramData\chocolatey\lib',
+              "$env:ProgramFiles\Microsoft\Edge",
+              'C:\hostedtoolcache\windows\PyPy',
+              'C:\hostedtoolcache\windows\Ruby'
+            )) {
+            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Continue }
+          }
+          Get-PSDrive C | Select-Object Name, @{n='FreeGB'; e={[math]::Round($_.Free / 1GB, 1)}} | Format-Table
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.28.5
+          run_install: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      - name: Write the Windows packaging settings
+        # `.env.windows` is Git-ignored upstream. An unsigned build only needs the
+        # application ID, the deployment selection, and the mandatory-update
+        # origin; version numbering falls back to the product version.
+        run: |
+          $lines = @(
+            'DSH_DESKTOP_APP_ID=com.deepseek.dsh',
+            'DSH_DESKTOP_AUTO_UPDATE_ENV=production',
+            'DSH_DESKTOP_MANDATORY_UPDATE_PROD_ORIGIN=https://harness.deepseek.com',
+            'DSH_DESKTOP_WINDOWS_COMPRESSION_LEVEL=${{ inputs.compression_level }}'
+          ) -join "`r`n"
+          $target = Join-Path $env:GITHUB_WORKSPACE 'apps/desktop/.env.windows'
+          [IO.File]::WriteAllText($target, $lines + "`r`n", (New-Object Text.UTF8Encoding($false)))
+          Get-Content $target
+
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check packaging configuration and toolchain
+        run: pnpm run package:desktop:win:x64 --check --unsigned
+
+      - name: Build unsigned installer
+        run: pnpm run package:desktop:win:x64 --unsigned
+
+      - name: List produced artifacts
+        if: always()
+        run: |
+          $root = Join-Path $env:GITHUB_WORKSPACE 'apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts'
+          if (Test-Path -LiteralPath $root) {
+            Get-ChildItem -LiteralPath $root -Recurse -File |
+              Select-Object FullName, @{n='MB'; e={[math]::Round($_.Length / 1MB, 1)}} | Format-Table -AutoSize
+          } else {
+            Write-Host "unsigned-artifacts directory does not exist"
+          }
+
+      - name: Retain installer
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts/**
+            !apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts/**/*.blockmap
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 14
+
+      - name: Retain packaging diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-package-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: apps/desktop/.desktop-build/packaging-runs/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 7
